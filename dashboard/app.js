@@ -14,7 +14,7 @@
   function signOf(map, term) { var k = Object.keys(map).find(function (x) { return term.indexOf(x) >= 0; }); return k ? map[k] : undefined; }
   function pal() {
     var L = state.theme === 'light';
-    return { acc: L ? '#1c7a44' : '#43b581', mut: L ? '#7d90a8' : '#54677c', grid: L ? '#d5dee8' : '#1c2634', faint: L ? '#4f6178' : '#7e90a4', blue: L ? '#2b5fb4' : '#5b8dd9', amb: L ? '#8f6208' : '#d9a441', ink: L ? '#16212c' : '#d8e0e8' };
+    return { acc: L ? '#1c7a44' : '#43b581', mut: L ? '#7d90a8' : '#54677c', grid: L ? '#d5dee8' : '#1c2634', faint: L ? '#3a4e66' : '#7e90a4', blue: L ? '#2b5fb4' : '#5b8dd9', amb: L ? '#8f6208' : '#d9a441', ink: L ? '#16212c' : '#d8e0e8' };
   }
 
   function esc(s) { return String(s === null || s === undefined ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
@@ -533,7 +533,7 @@
     s += '<line x1="' + X(a).toFixed(1) + '" y1="' + Y(a).toFixed(1) + '" x2="' + X(b).toFixed(1) + '" y2="' + Y(b).toFixed(1) + '" stroke="' + P.ink + '" stroke-width="1.6"/>' +
       '<line x1="' + X(a).toFixed(1) + '" y1="' + Y(a * 3).toFixed(1) + '" x2="' + X(b / 3).toFixed(1) + '" y2="' + Y(b).toFixed(1) + '" stroke="' + P.amb + '" stroke-dasharray="5 4"/>' +
       '<line x1="' + X(a * 3).toFixed(1) + '" y1="' + Y(a).toFixed(1) + '" x2="' + X(b).toFixed(1) + '" y2="' + Y(b / 3).toFixed(1) + '" stroke="' + P.amb + '" stroke-dasharray="5 4"/>' +
-      '<text x="' + (X(b / 3) - 8).toFixed(1) + '" y="' + (Y(b) + 18).toFixed(1) + '" fill="' + P.amb + '" font-size="14" text-anchor="end">×3 band</text>' +
+      '<text x="' + (X(b / 3) - 8).toFixed(1) + '" y="' + (Y(b) + 18).toFixed(1) + '" fill="' + P.amb + '" font-size="14" font-weight="400" text-anchor="end">×3 band</text>' +
       '<text x="' + (W - R - 4) + '" y="' + (H - B - 8) + '" fill="' + P.faint + '" font-size="14" text-anchor="end">held-out model price →</text>';
     pts.forEach(function (p) {
       var inBand = p.ratio >= 1 / 3 && p.ratio <= 3;
