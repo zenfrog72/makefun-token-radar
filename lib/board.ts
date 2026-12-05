@@ -6,15 +6,17 @@ import { DEFAULT_SCENARIO, farmPlan, gasFor, primaryChain, stepText } from './fa
 import { fitModels, scoreBoard, selectComps, type FittedModels } from './model.ts';
 import {
   familyOf,
+  isPreToken,
   isRanked,
   ledgerGroup,
+  stemOf,
   type LedgerGroup,
   type Snapshot,
   type SnapshotProtocol,
 } from './snapshot.ts';
 import { fnv1a, roundTo } from './stats.ts';
 
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 export interface BoardRow {
   rank: number;
@@ -79,18 +81,32 @@ export interface RadarRow {
   fees_week: number;
   steps: { tag: string; text: string; cost: string; time: string }[];
   peers: PeerView[];
+  /** Stem kinship: the value model's uplift applies to this row. */
+  kinship: number;
+  kin_tok: number;
+  kin_pre: number;
+  stem: string;
+  /** The stem's other listings, largest first: what the detail view's stem panel names. */
+  stem_sibs: { name: string; slug: string; tvl_usd: number; status: string }[];
 }
 
 const LEDGER_LABEL: Record<LedgerGroup, string> = {
   ranked_watchlist: 'Ranked · watchlist',
   ranked_above_floor: 'Ranked · off-list, above the floor',
   ranked_early: 'Ranked · early, below the floor',
-  token_priced: 'Token trades · priced comp',
-  token_unpriced: 'Token recorded · no usable cap',
+  token_priced: 'Token trades · usable cap (priced comp)',
+  token_unpriced: 'Token recorded · cap not usable',
   out_bridge: 'Out · bridge',
   out_staking: 'Out · liquid staking',
   out_exchange: 'Out · exchange',
   out_versioned: 'Out · versioned or wrapped',
+};
+
+const OUT_REASON: Partial<Record<LedgerGroup, string>> = {
+  out_bridge: 'bridge',
+  out_staking: 'liquid staking',
+  out_exchange: 'exchange',
+  out_versioned: 'versioned or wrapped name',
 };
 
 const LEDGER_ORDER: LedgerGroup[] = [
@@ -116,13 +132,13 @@ function peersFor(p: SnapshotProtocol, snapshot: Snapshot, models: FittedModels)
     tvl_usd: c.p.tvl_usd,
     mcap_usd: c.p.mcap_usd!,
     multiple: roundTo(c.p.mcap_usd! / c.p.tvl_usd, 3),
-    loo_multiple: roundTo(models.value.compLooMultiple.get(c.p.slug) ?? c.p.mcap_usd! / c.p.tvl_usd, 3),
+    loo_multiple: roundTo(models.value.compLooRatio.get(c.p.slug) ?? 1, 3),
   });
   const byDist = (a: (typeof comps)[number], b: (typeof comps)[number]): number =>
     Math.abs(Math.log(a.p.tvl_usd) - lnT) - Math.abs(Math.log(b.p.tvl_usd) - lnT);
   const sameCat = comps.filter((c) => c.p.category === p.category && c.p.slug !== p.slug).sort(byDist);
   const sameFam = comps.filter((c) => c.p.category !== p.category && familyOf(c.p.category) === familyOf(p.category)).sort(byDist);
-  return [...sameCat, ...sameFam].slice(0, 8).map(view);
+  return [...sameCat, ...sameFam].slice(0, 4).map(view);
 }
 
 export interface BuiltEntry {
@@ -179,6 +195,7 @@ export function buildEntry(snapshot: Snapshot): BuiltEntry {
 
   const rows: RadarRow[] = scored.map((s, i) => {
     const plan = farmPlan({ p: s.p, tvlUsd: s.p.tvl_usd, impliedUsd: s.implied, change7d: s.p.change_7d }, DEFAULT_SCENARIO);
+    const f = models.facts.get(s.p.slug)!;
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -206,8 +223,25 @@ export function buildEntry(snapshot: Snapshot): BuiltEntry {
       fees_week: plan.math.feesPerWeek,
       steps: plan.steps,
       peers: peersFor(s.p, snapshot, models),
+      kinship: f.kinship ? 1 : 0,
+      kin_tok: f.kinTok ? 1 : 0,
+      kin_pre: f.kinPre ? 1 : 0,
+      stem: stemOf(s.p.name),
+      stem_sibs: f.siblings.slice(0, 6).map((q) => ({
+        name: q.name,
+        slug: q.slug,
+        tvl_usd: q.tvl_usd,
+        status: isPreToken(q) ? 'pre-token' : 'records a token',
+      })),
     };
   });
+
+  // The giants the house rules set aside: the largest excluded protocols, named with their reason.
+  const giants = snapshot.protocols
+    .filter((p) => OUT_REASON[groups.get(p.slug)!] !== undefined)
+    .sort((a, b) => b.tvl_usd - a.tvl_usd)
+    .slice(0, 5)
+    .map((p) => ({ name: p.name, tvl_usd: p.tvl_usd, reason: OUT_REASON[groups.get(p.slug)!]! }));
 
   const v = models.value;
   const o = models.odds;
@@ -227,13 +261,16 @@ export function buildEntry(snapshot: Snapshot): BuiltEntry {
       honesty_p1090_wf: Math.round(v.honesty.p1090Wf * 100),
       honesty_p2575_loo: Math.round(v.honesty.p2575Loo * 100),
       honesty_p1090_loo: Math.round(v.honesty.p1090Loo * 100),
+      within3_wf: Math.round(v.honesty.within3Wf * 100),
+      within3_loo: Math.round(v.honesty.within3Loo * 100),
       odds_brier_wf: roundTo(o.brierWf, 3),
       odds_base_brier_wf: roundTo(o.baseBrierWf, 3),
       odds_brier_tenfold: roundTo(o.brierTenfold, 3),
-      value_terms_kept: v.kept.length,
-      value_terms_tested: 6,
+      value_terms_kept: v.kept.length + 1,
+      value_terms_tested: 8,
       odds_terms_kept: o.kept.length,
-      odds_terms_tested: 5,
+      odds_terms_tested: 7,
+      kinship_rows: rows.filter((r) => r.kinship === 1).length,
       farm_count: verdicts.FARM,
       marginal_count: verdicts.MARGINAL,
       skip_count: verdicts.SKIP,
@@ -242,20 +279,24 @@ export function buildEntry(snapshot: Snapshot): BuiltEntry {
       protocols: snapshot.protocols.length,
     },
     ledger,
+    giants,
     value: {
       kept: v.kept,
       intercept: v.intercept,
       ln_tvl: v.lnTvl,
-      growth: v.growth,
-      age: v.age,
-      chains: v.chains,
-      family_effects: v.familyEffects,
-      category_effects: v.categoryEffects,
+      kinship: v.kinship,
+      se: { intercept: roundTo(v.se.intercept, 3), ln_tvl: roundTo(v.se.lnTvl, 3), kinship: roundTo(v.se.kinship, 3) },
+      kinship_boot: {
+        median: roundTo(v.kinshipBoot.median, 2),
+        p5: roundTo(v.kinshipBoot.p5, 2),
+        p95: roundTo(v.kinshipBoot.p95, 2),
+        share_positive: Math.round(v.kinshipBoot.sharePositive * 100),
+      },
       flat_multiple: v.flatMultiple,
       multiple_at_100m: v.multipleAt100m,
       comps_used: v.compsUsed,
       resid_q: v.residQ,
-      ladder: v.ladder,
+      ladder: v.ladder.map((r) => ({ ...r, loo: roundTo(r.loo, 3), wf: roundTo(r.wf, 3) })),
     },
     odds: {
       kept: o.kept,

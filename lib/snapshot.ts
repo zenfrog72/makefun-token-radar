@@ -68,12 +68,25 @@ export type LedgerGroup =
   | 'out_versioned';
 
 /**
+ * Whether a recorded cap can price the model: a real market (at least $1M), a cap-to-TVL ratio
+ * inside [0.01, 100] (outside it the multiple measures a wrapper or a dust listing, not a token
+ * market), and a listing date to place it in time. The ledger and the model's comp set share this
+ * one predicate, so "priced comp" on the page is exactly the rows the fit used.
+ */
+export function usableCap(p: SnapshotProtocol): boolean {
+  if (p.mcap_usd === null || p.listed_at === null || p.tvl_usd <= 0) return false;
+  if (p.mcap_usd < 1_000_000) return false;
+  const ratio = p.mcap_usd / p.tvl_usd;
+  return ratio >= 0.01 && ratio <= 100;
+}
+
+/**
  * Classify one protocol. Order matters: a protocol that records a token is never ranked; a watchlist
  * slug is always ranked (the house's own rule already kept bridges, staking products, exchanges and
  * versioned names off it, so the watchlist check comes first among the pre-token groups).
  */
 export function ledgerGroup(p: SnapshotProtocol, watchlist: Set<string>, floorUsd: number): LedgerGroup {
-  if (!isPreToken(p)) return p.mcap_usd !== null && p.tvl_usd > 0 ? 'token_priced' : 'token_unpriced';
+  if (!isPreToken(p)) return usableCap(p) ? 'token_priced' : 'token_unpriced';
   if (watchlist.has(p.slug)) return 'ranked_watchlist';
   if (p.category !== null && BRIDGE_CATEGORIES.has(p.category)) return 'out_bridge';
   if (p.category !== null && STAKING_CATEGORIES.has(p.category)) return 'out_staking';
@@ -131,6 +144,58 @@ export function familyOf(category: string | null): string {
     default:
       return 'Other';
   }
+}
+
+/**
+ * A protocol's name stem: its first name token, lowercased. Protocols sharing a stem are one
+ * project's listings (a lend market beside its exchange, a vault beside its parent). The snapshot
+ * records them as separate rows; the model reads the stem as one fact about the family.
+ */
+export function stemOf(name: string): string {
+  const first = name.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 0)[0];
+  return first ?? name.toLowerCase();
+}
+
+/** The stem facts one protocol carries, computed once over the whole snapshot. */
+export interface StemFacts {
+  /** Another listing of the same stem records a token. */
+  kinTok: boolean;
+  /** Another listing of the same stem is still pre-token. */
+  kinPre: boolean;
+  /**
+   * The value model's kinship term: a pre-token stem sibling exists AND this row is the one the
+   * stem's token would price — it records a token itself, or it is the largest pre-token listing
+   * of the stem. Largest-only keeps one stem from being priced twice.
+   */
+  kinship: boolean;
+  /** The other listings of the stem, largest first. */
+  siblings: SnapshotProtocol[];
+}
+
+/** Stem facts for every protocol, keyed by slug. */
+export function stemFacts(protocols: SnapshotProtocol[]): Map<string, StemFacts> {
+  const byStem = new Map<string, SnapshotProtocol[]>();
+  for (const p of protocols) {
+    const s = stemOf(p.name);
+    const list = byStem.get(s);
+    if (list) list.push(p);
+    else byStem.set(s, [p]);
+  }
+  const out = new Map<string, StemFacts>();
+  for (const p of protocols) {
+    const sibs = (byStem.get(stemOf(p.name)) ?? []).filter((q) => q.slug !== p.slug);
+    const kinTok = sibs.some((q) => !isPreToken(q));
+    const preSibs = sibs.filter((q) => isPreToken(q));
+    const kinPre = preSibs.length > 0;
+    const largestPre = isPreToken(p) && preSibs.every((q) => q.tvl_usd < p.tvl_usd || (q.tvl_usd === p.tvl_usd && q.slug > p.slug));
+    out.set(p.slug, {
+      kinTok,
+      kinPre,
+      kinship: kinPre && (!isPreToken(p) || largestPre),
+      siblings: [...sibs].sort((a, b) => b.tvl_usd - a.tvl_usd),
+    });
+  }
+  return out;
 }
 
 /** The snapshot out of a file's text, refused unless it is the shape the model scores. */

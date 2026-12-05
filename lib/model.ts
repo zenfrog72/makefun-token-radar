@@ -1,485 +1,490 @@
-// model.ts — the radar's fitted model: a value model and a launch-odds model, each term kept only
-// if it lowers the held-out miss in two different tests, each number on the dashboard traceable to
-// a fit on the snapshot's own rows. No protocol name is ever special-cased.
+// model.ts — the two fitted models behind the board, and the tests that decide what enters them.
 //
-// Value:  ln(cap) is fitted on the traded tokens that carry a cap, a TVL, a sane cap/TVL ratio and
-//         a listing date. Terms enter in a fixed order — size curve, family, category, growth, age,
-//         chain count, and a placebo control — and a term stays only if it lowers the multiplicative
-//         miss both leave-one-out and walk-forward (fit on the earlier-listed, tested on the later).
-// Odds:   a logistic model on the peers (protocols listed at least a year before the snapshot),
-//         outcome "records a token", validated by ten-fold and walk-forward Brier scores under the
-//         same keep rule. A board row's odds are read off the fitted curve conditionally: the share
-//         of like peers that record a token by the oldest cohort's age, given none by its own age.
+// Value if a token launches: ln(cap) on ln(TVL), plus a kinship term — a protocol whose name-stem
+// family already trades at this scale prices higher (see snapshot.ts stemFacts). Launch odds: a
+// logistic fit on peers at least a year old, from age, stem kinship (a sibling records a token, a
+// sibling is still pre-token) and the family's token rate. Implied value = value-if × odds.
+//
+// Every candidate term faces the same dual test: it must lower the held-out miss twice —
+// leave-one-out (exact, via the hat matrix) and walk-forward (earlier-listed tokens price
+// later-listed ones, three expanding origins). Terms that fail are printed in the ladder and left
+// out of the figure. The comp set is the snapshot's usable caps (usableCap in snapshot.ts): a cap
+// of at least $1M, a cap/TVL ratio inside [0.01, 100], a listing date. Coefficients are rounded
+// to six decimals before scoring, so the dashboard's browser recompute matches this program byte
+// for byte; the seal on the page is that check, run live.
 
-import { ageDays, familyOf, isPreToken, type Snapshot, type SnapshotProtocol } from './snapshot.ts';
-import { brier, fitLinear, fitLogistic, median, missFactor, quantile, rng, roundTo, type LinearFit } from './stats.ts';
+import { ageDays, familyOf, isPreToken, stemFacts, usableCap, type Snapshot, type SnapshotProtocol, type StemFacts } from './snapshot.ts';
+import { brier, fitLinear, fitLogistic, median, missFactor, quantile, rng, roundTo } from './stats.ts';
 
-/** Growth as the model reads it: the 7-day change in per cent, winsorised, as a fraction. */
-export function growthFeature(change7d: number | null): number {
-  const pct = change7d === null || !Number.isFinite(change7d) ? 0 : Math.min(120, Math.max(-60, change7d));
-  return pct / 100;
+const DAY_YEAR = 365.25;
+
+/** The 7-day change as a winsorised fraction; missing reads as no change. */
+export function growthF(change7d: number | null): number {
+  const p = change7d === null || !Number.isFinite(change7d) ? 0 : Math.min(120, Math.max(-60, change7d));
+  return p / 100;
 }
 
-/** A traded token usable as a pricing comp: cap and TVL present, ratio sane, listing date known. */
+function logit(p: number): number {
+  const c = Math.min(0.999, Math.max(0.001, p));
+  return Math.log(c / (1 - c));
+}
+
+/** One priced comp: a protocol with a usable cap, with everything the fits read off it. */
 export interface Comp {
   p: SnapshotProtocol;
   lnTvl: number;
   lnCap: number;
   ageYears: number;
-  listedAt: string;
+  growth: number;
+  chainsLn: number;
+  family: string;
+  kinship: number;
 }
 
-const RATIO_MIN = 0.002;
-const RATIO_MAX = 500;
-
+/** The model's comp set: usable caps, oldest listing first (the walk-forward order). */
 export function selectComps(snapshot: Snapshot): Comp[] {
-  const comps: Comp[] = [];
-  for (const p of snapshot.protocols) {
-    if (p.mcap_usd === null || p.tvl_usd <= 0 || p.listed_at === null) continue;
-    const ratio = p.mcap_usd / p.tvl_usd;
-    if (ratio < RATIO_MIN || ratio > RATIO_MAX) continue;
-    const age = ageDays(snapshot.as_of, p.listed_at);
-    if (age === null) continue;
-    comps.push({ p, lnTvl: Math.log(p.tvl_usd), lnCap: Math.log(p.mcap_usd), ageYears: age / 365, listedAt: p.listed_at });
-  }
-  comps.sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
-  return comps;
+  const facts = stemFacts(snapshot.protocols);
+  return snapshot.protocols
+    .filter((p) => usableCap(p))
+    .map((p) => ({
+      p,
+      lnTvl: Math.log(Math.max(1, p.tvl_usd)),
+      lnCap: Math.log(p.mcap_usd!),
+      ageYears: (ageDays(snapshot.as_of, p.listed_at) ?? 0) / DAY_YEAR,
+      growth: growthF(p.change_7d),
+      chainsLn: Math.log(Math.max(1, p.chains.length)),
+      family: familyOf(p.category),
+      kinship: facts.get(p.slug)!.kinship ? 1 : 0,
+    }))
+    .sort((a, b) => (a.p.listed_at! < b.p.listed_at! ? -1 : a.p.listed_at! > b.p.listed_at! ? 1 : a.p.slug < b.p.slug ? -1 : 1));
 }
 
-// ---------------------------------------------------------------------------
-// The value model's term ladder
-// ---------------------------------------------------------------------------
-
-type ValueTerm = 'size' | 'family' | 'category' | 'growth' | 'age' | 'chains' | 'control';
-
-const VALUE_TERM_LABEL: Record<ValueTerm, string> = {
-  size: '+ size curve, ln TVL',
-  family: '+ family effect · ridge 16',
-  category: '+ category effect · ridge 64',
-  growth: '+ 7-day TVL growth',
-  age: '+ age, years listed',
-  chains: '+ chain count, ln',
-  control: '+ control: growth of another row',
-};
-
-export interface LadderRow {
+export interface ValueLadderRow {
   term: string;
   loo: number;
   wf: number;
-  verdict: 'baseline' | 'kept' | 'tested, not kept' | 'must not help';
-}
-
-/** The design matrix for a set of active terms over the comps, with ridge penalties per column. */
-function valueDesign(comps: Comp[], terms: ValueTerm[], families: string[], categories: string[]): { X: number[][]; penalty: number[]; columns: string[] } {
-  const columns: string[] = ['intercept', 'lnTvl'];
-  if (terms.includes('family')) for (const f of families) columns.push(`fam:${f}`);
-  if (terms.includes('category')) for (const c of categories) columns.push(`cat:${c}`);
-  if (terms.includes('growth')) columns.push('growth');
-  if (terms.includes('age')) columns.push('age');
-  if (terms.includes('chains')) columns.push('chains');
-  if (terms.includes('control')) columns.push('control');
-  const penOf = (col: string): number => (col.startsWith('fam:') ? 16 : col.startsWith('cat:') ? 64 : 0);
-  // The placebo: each comp is handed the growth of the comp 37 places later in slug order.
-  const placebo = comps.map((_, i) => growthFeature(comps[(i + 37) % comps.length]!.p.change_7d));
-  const X = comps.map((c, i) =>
-    columns.map((col) => {
-      if (col === 'intercept') return 1;
-      if (col === 'lnTvl') return c.lnTvl;
-      if (col.startsWith('fam:')) return familyOf(c.p.category) === col.slice(4) ? 1 : 0;
-      if (col.startsWith('cat:')) return (c.p.category ?? '') === col.slice(4) ? 1 : 0;
-      if (col === 'growth') return growthFeature(c.p.change_7d);
-      if (col === 'age') return c.ageYears;
-      if (col === 'chains') return Math.log(Math.max(1, c.p.chains.length));
-      if (col === 'control') return placebo[i]!;
-      return 0;
-    }),
-  );
-  return { X, penalty: columns.map(penOf), columns };
+  verdict: 'kept' | 'tested, not kept';
 }
 
 export interface ValueModel {
-  /** Terms the dual test kept, in ladder order. */
-  kept: ValueTerm[];
-  ladder: LadderRow[];
-  compsUsed: number;
-  /** Final coefficients, rounded to 6 dp: the exact numbers the dashboard recomputes with. */
   intercept: number;
   lnTvl: number;
-  growth: number;
-  age: number;
-  chains: number;
-  familyEffects: Record<string, number>;
-  categoryEffects: Record<string, number>;
-  /** The flat median cap/TVL multiple, and the fitted multiple read at $100M of TVL. */
+  kinship: number;
+  /** Bootstrap standard errors (200 seeded refits), in log units. */
+  se: { intercept: number; lnTvl: number; kinship: number };
+  /** The kinship multiplier across bootstrap refits: median, 5th–95th percentile, share above 1. */
+  kinshipBoot: { median: number; p5: number; p95: number; sharePositive: number };
   flatMultiple: number;
   multipleAt100m: number;
-  /** Residual quantiles of the final fit (ln space), for the printed ranges. */
-  residQ: { q10: number; q25: number; q75: number; q90: number };
+  compsUsed: number;
   looMiss: number;
   wfMiss: number;
   flatLooMiss: number;
   flatWfMiss: number;
-  /** Share of real caps inside the printed ranges, leave-one-out and walk-forward. */
-  honesty: { p2575Loo: number; p2575Wf: number; p1090Loo: number; p1090Wf: number };
-  /** Each comp's leave-one-out model multiple (cap/TVL), for the detail view's peer table. */
-  compLooMultiple: Map<string, number>;
-  /** Predict ln(cap) for any protocol-shaped input, with the rounded coefficients. */
-  predictLn: (p: SnapshotProtocol, asOf: string, ageYears?: number) => number;
+  residQ: { q10: number; q25: number; q75: number; q90: number };
+  honesty: { p2575Loo: number; p1090Loo: number; p2575Wf: number; p1090Wf: number; within3Loo: number; within3Wf: number };
+  ladder: ValueLadderRow[];
+  kept: string[];
+  /** Per comp slug: its cap ÷ the model's leave-one-out figure for it (the peers table's last column). */
+  compLooRatio: Map<string, number>;
 }
-
-function fitValueModel(snapshot: Snapshot): ValueModel {
-  const comps = selectComps(snapshot);
-  const y = comps.map((c) => c.lnCap);
-  const families = [...new Set(comps.map((c) => familyOf(c.p.category)))].sort();
-  const categories = [...new Set(comps.map((c) => c.p.category ?? ''))].sort();
-  // Walk-forward: three expanding origins over the listing-date order — fit the earliest 50%, 65%
-  // and 80% in turn, predict the next slice each time, and pool every out-of-sample prediction.
-  const byDate = [...comps].sort((a, b) => (a.listedAt < b.listedAt ? -1 : a.p.slug < b.p.slug ? -1 : 1));
-  const ORIGINS = [0.5, 0.65, 0.8];
-  const wfChunks = ORIGINS.map((o, i) => {
-    const from = Math.floor(byDate.length * o);
-    const to = i + 1 < ORIGINS.length ? Math.floor(byDate.length * ORIGINS[i + 1]!) : byDate.length;
-    return { train: byDate.slice(0, from), test: byDate.slice(from, to) };
-  });
-
-  const flat = (() => {
-    const ratios = comps.map((c) => Math.exp(c.lnCap - c.lnTvl));
-    const med = median(ratios);
-    const looPred = comps.map((c, i) => {
-      const rest = ratios.filter((_, j) => j !== i);
-      return c.lnTvl + Math.log(median(rest));
-    });
-    const wfPred: number[] = [];
-    const wfActual: number[] = [];
-    for (const chunk of wfChunks) {
-      const m = median(chunk.train.map((c) => Math.exp(c.lnCap - c.lnTvl)));
-      for (const c of chunk.test) {
-        wfPred.push(c.lnTvl + Math.log(m));
-        wfActual.push(c.lnCap);
-      }
-    }
-    return { med, looMiss: missFactor(looPred, y), wfMiss: missFactor(wfPred, wfActual) };
-  })();
-
-  const evaluate = (terms: ValueTerm[]): { loo: number; wf: number; fit: LinearFit; columns: string[] } => {
-    const { X, penalty, columns } = valueDesign(comps, terms, families, categories);
-    const fit = fitLinear(X, y, penalty);
-    const loo = missFactor(comps.map((_, i) => fit.looPredict(i)), y);
-    const wfPred: number[] = [];
-    const wfActual: number[] = [];
-    for (const chunk of wfChunks) {
-      const trainDesign = valueDesign(chunk.train, terms, families, categories);
-      const trainFit = fitLinear(trainDesign.X, chunk.train.map((c) => c.lnCap), trainDesign.penalty);
-      const testDesign = valueDesign(chunk.test, terms, families, categories);
-      chunk.test.forEach((c, j) => {
-        wfPred.push(trainFit.predict(testDesign.X[j]!));
-        wfActual.push(c.lnCap);
-      });
-    }
-    return { loo, wf: missFactor(wfPred, wfActual), fit, columns };
-  };
-
-  const ladder: LadderRow[] = [{ term: 'flat median multiple', loo: flat.looMiss, wf: flat.wfMiss, verdict: 'baseline' }];
-  let current: ValueTerm[] = [];
-  let currentScore = { loo: flat.looMiss, wf: flat.wfMiss };
-  const order: ValueTerm[] = ['size', 'family', 'category', 'growth', 'age', 'chains', 'control'];
-  for (const term of order) {
-    const trial = [...current, term];
-    const ev = evaluate(trial);
-    const helps = ev.loo < currentScore.loo && ev.wf < currentScore.wf;
-    if (term === 'control') {
-      ladder.push({ term: VALUE_TERM_LABEL[term], loo: ev.loo, wf: ev.wf, verdict: 'must not help' });
-      continue;
-    }
-    ladder.push({ term: VALUE_TERM_LABEL[term], loo: ev.loo, wf: ev.wf, verdict: helps ? 'kept' : 'tested, not kept' });
-    if (helps) {
-      current = trial;
-      currentScore = { loo: ev.loo, wf: ev.wf };
-    }
-  }
-
-  const finalEv = evaluate(current);
-  const { columns } = finalEv;
-  const beta = finalEv.fit.beta.map((b) => roundTo(b, 6));
-  const coef = (name: string): number => {
-    const at = columns.indexOf(name);
-    return at >= 0 ? beta[at]! : 0;
-  };
-  const familyEffects: Record<string, number> = {};
-  const categoryEffects: Record<string, number> = {};
-  columns.forEach((col, j) => {
-    if (col.startsWith('fam:')) familyEffects[col.slice(4)] = beta[j]!;
-    if (col.startsWith('cat:')) categoryEffects[col.slice(4)] = beta[j]!;
-  });
-  const model: Omit<ValueModel, 'predictLn'> = {
-    kept: current,
-    ladder,
-    compsUsed: comps.length,
-    intercept: coef('intercept'),
-    lnTvl: coef('lnTvl'),
-    growth: coef('growth'),
-    age: coef('age'),
-    chains: coef('chains'),
-    familyEffects,
-    categoryEffects,
-    flatMultiple: roundTo(flat.med, 4),
-    multipleAt100m: 0,
-    residQ: { q10: 0, q25: 0, q75: 0, q90: 0 },
-    looMiss: currentScore.loo,
-    wfMiss: currentScore.wf,
-    flatLooMiss: flat.looMiss,
-    flatWfMiss: flat.wfMiss,
-    honesty: { p2575Loo: 0, p2575Wf: 0, p1090Loo: 0, p1090Wf: 0 },
-    compLooMultiple: new Map(),
-  };
-  const predictLn = (p: SnapshotProtocol, asOf: string, ageYears?: number): number => {
-    const age = ageDays(asOf, p.listed_at);
-    let z = model.intercept + model.lnTvl * Math.log(Math.max(1, p.tvl_usd));
-    if (current.includes('family')) z += model.familyEffects[familyOf(p.category)] ?? 0;
-    if (current.includes('category')) z += model.categoryEffects[p.category ?? ''] ?? 0;
-    if (current.includes('growth')) z += model.growth * growthFeature(p.change_7d);
-    if (current.includes('age')) z += model.age * (ageYears ?? (age === null ? 1 : age / 365));
-    if (current.includes('chains')) z += model.chains * Math.log(Math.max(1, p.chains.length));
-    return z;
-  };
-  model.multipleAt100m = roundTo(Math.exp(predictLn({ slug: '', name: '', category: null, chains: [], tvl_usd: 100_000_000, change_7d: 0, mcap_usd: null, listed_at: null, gecko_id: null, symbol: null }, snapshot.as_of)) / 100_000_000, 4);
-
-  // Ranges and honesty from the final fit's leave-one-out residuals; walk-forward honesty refits
-  // on the earlier-listed and reads the later-listed caps against intervals from train residuals.
-  const looPred = comps.map((_, i) => finalEv.fit.looPredict(i));
-  const resid = comps.map((c, i) => c.lnCap - looPred[i]!);
-  model.residQ = {
-    q10: roundTo(quantile(resid, 0.1), 6),
-    q25: roundTo(quantile(resid, 0.25), 6),
-    q75: roundTo(quantile(resid, 0.75), 6),
-    q90: roundTo(quantile(resid, 0.9), 6),
-  };
-  const inside = (pred: number, actual: number, lo: number, hi: number): boolean => actual >= pred + lo && actual <= pred + hi;
-  model.honesty.p2575Loo = comps.filter((c, i) => inside(looPred[i]!, c.lnCap, model.residQ.q25, model.residQ.q75)).length / comps.length;
-  model.honesty.p1090Loo = comps.filter((c, i) => inside(looPred[i]!, c.lnCap, model.residQ.q10, model.residQ.q90)).length / comps.length;
-  {
-    // Walk-forward honesty, pooled over the same three origins: each origin's intervals are built
-    // from its own training residuals, then read against the caps that listed after it.
-    let n = 0;
-    let in2575 = 0;
-    let in1090 = 0;
-    for (const chunk of wfChunks) {
-      const trainDesign = valueDesign(chunk.train, current, families, categories);
-      const trainFit = fitLinear(trainDesign.X, chunk.train.map((c) => c.lnCap), trainDesign.penalty);
-      const trainResid = chunk.train.map((c, j) => c.lnCap - trainFit.fitted[j]!);
-      const tq = { q10: quantile(trainResid, 0.1), q25: quantile(trainResid, 0.25), q75: quantile(trainResid, 0.75), q90: quantile(trainResid, 0.9) };
-      const testDesign = valueDesign(chunk.test, current, families, categories);
-      chunk.test.forEach((c, j) => {
-        const pred = trainFit.predict(testDesign.X[j]!);
-        n += 1;
-        if (inside(pred, c.lnCap, tq.q25, tq.q75)) in2575 += 1;
-        if (inside(pred, c.lnCap, tq.q10, tq.q90)) in1090 += 1;
-      });
-    }
-    model.honesty.p2575Wf = in2575 / n;
-    model.honesty.p1090Wf = in1090 / n;
-  }
-  comps.forEach((c, i) => model.compLooMultiple.set(c.p.slug, Math.exp(looPred[i]!) / c.p.tvl_usd));
-  return { ...model, predictLn };
-}
-
-// ---------------------------------------------------------------------------
-// The launch-odds model
-// ---------------------------------------------------------------------------
-
-type OddsTerm = 'age' | 'size' | 'growth' | 'chains' | 'family';
-
-const ODDS_TERM_LABEL: Record<OddsTerm, string> = {
-  age: '+ age, years listed',
-  size: '+ size curve, ln TVL',
-  growth: '+ 7-day TVL growth',
-  chains: '+ chain count, ln',
-  family: '+ family effect · ridge 16',
-};
 
 export interface OddsLadderRow {
   term: string;
   tenfold: number;
-  tenfoldCalled: number;
   wf: number;
+  tenfoldCalled: number;
   wfCalled: number;
-  verdict: 'baseline' | 'kept' | 'tested, not kept';
+  verdict: 'kept' | 'tested, not kept';
 }
 
 export interface OddsModel {
-  kept: OddsTerm[];
-  ladder: OddsLadderRow[];
-  peers: number;
-  baseRate: number;
-  /** Final logistic coefficients in feature order [age, lnTvl, growth, lnChains, familyRate], rounded. */
+  /** [intercept, age, kinTok, kinPre, family logit], rounded to 6dp for the browser. */
   beta: number[];
-  /** The shrunk per-family token rate the family feature reads (only used when the term is kept). */
+  baseRate: number;
+  peers: number;
   familyRate: Record<string, number>;
+  aMaxYears: number;
   brierTenfold: number;
   brierWf: number;
-  baseBrierTenfold: number;
   baseBrierWf: number;
-  /** The oldest peer cohort's age in years: the horizon the conditional odds read to. */
-  aMaxYears: number;
-  /** P(records a token by age t) for a protocol with these features, from the fitted curve. */
-  probByAge: (p: SnapshotProtocol, asOf: string, ageYears: number) => number;
-  /** The conditional odds a pre-token protocol of the given age ever records a token. */
-  oddsFor: (p: SnapshotProtocol, asOf: string, ageYears: number) => number;
+  ladder: OddsLadderRow[];
+  kept: string[];
 }
+
+export interface FittedModels {
+  value: ValueModel;
+  odds: OddsModel;
+  medianAgeYears: number;
+  facts: Map<string, StemFacts>;
+}
+
+// ---------- value model ----------
+
+interface ValueDesign {
+  X: number[][];
+  penalty: number[];
+}
+
+/** The dummy-column universe of a comp set: fixed once so train, test and bootstrap columns align. */
+interface Universe {
+  families: string[];
+  categories: string[];
+  catGrowthMedian: Map<string, number>;
+}
+
+function universeOf(comps: Comp[]): Universe {
+  const families = [...new Set(comps.map((c) => c.family))].sort();
+  const categories = [...new Set(comps.map((c) => c.p.category ?? ''))].sort();
+  const catGrowthMedian = new Map<string, number>();
+  for (const cat of categories) {
+    catGrowthMedian.set(cat, median(comps.filter((c) => (c.p.category ?? '') === cat).map((c) => c.growth)));
+  }
+  return { families, categories, catGrowthMedian };
+}
+
+/** Design matrix for a set of value terms over the comps. Group terms add a ridge-penalised dummy block. */
+function valueDesign(comps: Comp[], terms: Set<string>, universe: Universe): ValueDesign {
+  const { families, categories, catGrowthMedian } = universe;
+  const X = comps.map((c, i) => {
+    const row = [1, c.lnTvl];
+    if (terms.has('family')) for (const f of families) row.push(c.family === f ? 1 : 0);
+    if (terms.has('category')) for (const cat of categories) row.push((c.p.category ?? '') === cat ? 1 : 0);
+    if (terms.has('kinship')) row.push(c.kinship);
+    if (terms.has('growth')) row.push(c.growth - (catGrowthMedian.get(c.p.category ?? '') ?? 0));
+    if (terms.has('age')) row.push(c.ageYears);
+    if (terms.has('chains')) row.push(c.chainsLn);
+    if (terms.has('control')) row.push(comps[(i + 1) % comps.length]!.lnTvl);
+    return row;
+  });
+  const penalty = [0, 0];
+  if (terms.has('family')) for (let j = 0; j < families.length; j++) penalty.push(16);
+  if (terms.has('category')) for (let j = 0; j < categories.length; j++) penalty.push(64);
+  if (terms.has('kinship')) penalty.push(0);
+  if (terms.has('growth')) penalty.push(0);
+  if (terms.has('age')) penalty.push(0);
+  if (terms.has('chains')) penalty.push(0);
+  if (terms.has('control')) penalty.push(0);
+  return { X, penalty };
+}
+
+/**
+ * Walk-forward miss: three expanding origins over the listing-date order — fit the earliest 50%,
+ * 65% and 80% in turn, predict the next slice each time, pool every out-of-sample prediction.
+ */
+function valueWf(comps: Comp[], terms: Set<string>): { miss: number; preds: number[]; actuals: number[]; intervals: { lo: number; hi: number; lo90: number; hi90: number }[] } {
+  const n = comps.length;
+  const cuts = [Math.floor(n * 0.5), Math.floor(n * 0.65), Math.floor(n * 0.8), n];
+  const preds: number[] = [];
+  const actuals: number[] = [];
+  const intervals: { lo: number; hi: number; lo90: number; hi90: number }[] = [];
+  for (let o = 0; o < 3; o++) {
+    const train = comps.slice(0, cuts[o]!);
+    const test = comps.slice(cuts[o]!, cuts[o + 1]!);
+    const universe = universeOf(train);
+    const { X, penalty } = valueDesign(train, terms, universe);
+    const fit = fitLinear(X, train.map((c) => c.lnCap), penalty);
+    const trainResid = train.map((c, i) => c.lnCap - fit.looPredict(i));
+    const q10 = quantile(trainResid, 0.1);
+    const q25 = quantile(trainResid, 0.25);
+    const q75 = quantile(trainResid, 0.75);
+    const q90 = quantile(trainResid, 0.9);
+    const { X: Xt } = valueDesign(test, terms, universe);
+    test.forEach((c, i) => {
+      const pr = fit.predict(Xt[i]!);
+      preds.push(pr);
+      actuals.push(c.lnCap);
+      intervals.push({ lo: pr + q25, hi: pr + q75, lo90: pr + q10, hi90: pr + q90 });
+    });
+  }
+  return { miss: missFactor(preds, actuals), preds, actuals, intervals };
+}
+
+function valueLoo(comps: Comp[], terms: Set<string>): { miss: number; preds: number[] } {
+  const { X, penalty } = valueDesign(comps, terms, universeOf(comps));
+  const fit = fitLinear(X, comps.map((c) => c.lnCap), penalty);
+  const preds = comps.map((_, i) => fit.looPredict(i));
+  return { miss: missFactor(preds, comps.map((c) => c.lnCap)), preds };
+}
+
+function flatMisses(comps: Comp[]): { loo: number; wf: number } {
+  const mults = comps.map((c) => c.p.mcap_usd! / c.p.tvl_usd);
+  const looPreds = comps.map((c, i) => Math.log(Math.max(1, c.p.tvl_usd) * median(mults.filter((_, j) => j !== i))));
+  const n = comps.length;
+  const cuts = [Math.floor(n * 0.5), Math.floor(n * 0.65), Math.floor(n * 0.8), n];
+  const wfPreds: number[] = [];
+  const wfActuals: number[] = [];
+  for (let o = 0; o < 3; o++) {
+    const m = median(mults.slice(0, cuts[o]!));
+    for (let i = cuts[o]!; i < cuts[o + 1]!; i++) {
+      wfPreds.push(Math.log(Math.max(1, comps[i]!.p.tvl_usd) * m));
+      wfActuals.push(comps[i]!.lnCap);
+    }
+  }
+  return { loo: missFactor(looPreds, comps.map((c) => c.lnCap)), wf: missFactor(wfPreds, wfActuals) };
+}
+
+const VALUE_CANDIDATES: { key: string; label: string }[] = [
+  { key: 'family', label: '+ family effect (ridge 16)' },
+  { key: 'category', label: '+ category effect (ridge 64)' },
+  { key: 'kinship', label: '+ stem kinship' },
+  { key: 'growth', label: '+ 7-day growth vs category median' },
+  { key: 'age', label: '+ years listed' },
+  { key: 'chains', label: '+ chain count (ln)' },
+  { key: 'control', label: '+ control: next comp’s TVL (placebo)' },
+];
+
+function fitValue(comps: Comp[]): ValueModel {
+  const flat = flatMisses(comps);
+  const sizeOnly = new Set<string>();
+  const sizeLoo = valueLoo(comps, sizeOnly);
+  const sizeWf = valueWf(comps, sizeOnly);
+  const ladder: ValueLadderRow[] = [
+    { term: 'Flat median multiple (no fit)', loo: flat.loo, wf: flat.wf, verdict: 'tested, not kept' },
+    { term: 'Size curve: ln cap on ln TVL', loo: sizeLoo.miss, wf: sizeWf.miss, verdict: 'kept' },
+  ];
+  const kept = new Set<string>();
+  let bestLoo = sizeLoo.miss;
+  let bestWf = sizeWf.miss;
+  for (const cand of VALUE_CANDIDATES) {
+    const trial = new Set([...kept, cand.key]);
+    const loo = valueLoo(comps, trial);
+    const wf = valueWf(comps, trial);
+    const pass = loo.miss < bestLoo && wf.miss < bestWf;
+    if (pass) {
+      kept.add(cand.key);
+      bestLoo = loo.miss;
+      bestWf = wf.miss;
+    }
+    ladder.push({ term: cand.label, loo: loo.miss, wf: wf.miss, verdict: pass ? 'kept' : 'tested, not kept' });
+  }
+
+  const universe = universeOf(comps);
+  const { X, penalty } = valueDesign(comps, kept, universe);
+  const fit = fitLinear(X, comps.map((c) => c.lnCap), penalty);
+  const looPreds = comps.map((_, i) => fit.looPredict(i));
+  const looResid = comps.map((c, i) => c.lnCap - looPreds[i]!);
+  const residQ = { q10: quantile(looResid, 0.1), q25: quantile(looResid, 0.25), q75: quantile(looResid, 0.75), q90: quantile(looResid, 0.9) };
+  const wf = valueWf(comps, kept);
+  const inBand = (actual: number, lo: number, hi: number) => (actual >= lo && actual <= hi ? 1 : 0);
+  const honesty = {
+    // Leave-one-out honesty, strict: each comp's interval comes from the other comps' residuals.
+    p2575Loo: comps.reduce((s, c, i) => {
+      const others = looResid.filter((_, j) => j !== i);
+      return s + inBand(c.lnCap, looPreds[i]! + quantile(others, 0.25), looPreds[i]! + quantile(others, 0.75));
+    }, 0) / comps.length,
+    p1090Loo: comps.reduce((s, c, i) => {
+      const others = looResid.filter((_, j) => j !== i);
+      return s + inBand(c.lnCap, looPreds[i]! + quantile(others, 0.1), looPreds[i]! + quantile(others, 0.9));
+    }, 0) / comps.length,
+    p2575Wf: wf.actuals.reduce((s, a, i) => s + inBand(a, wf.intervals[i]!.lo, wf.intervals[i]!.hi), 0) / wf.actuals.length,
+    p1090Wf: wf.actuals.reduce((s, a, i) => s + inBand(a, wf.intervals[i]!.lo90, wf.intervals[i]!.hi90), 0) / wf.actuals.length,
+    within3Loo: comps.reduce((s, c, i) => s + (Math.abs(c.lnCap - looPreds[i]!) <= Math.log(3) ? 1 : 0), 0) / comps.length,
+    within3Wf: wf.actuals.reduce((s, a, i) => s + (Math.abs(a - wf.preds[i]!) <= Math.log(3) ? 1 : 0), 0) / wf.actuals.length,
+  };
+
+  // Bootstrap: 200 seeded resamples of the comps, refit the kept design, read the spread.
+  const rand = rng(20261114);
+  const boots: number[][] = [];
+  while (boots.length < 200) {
+    const sample = comps.map(() => comps[Math.floor(rand() * comps.length)]!);
+    // A resample with no kinship comp cannot price the kinship term; redraw it.
+    if (kept.has('kinship') && !sample.some((c) => c.kinship === 1)) continue;
+    const d = valueDesign(sample, kept, universe);
+    boots.push(fitLinear(d.X, sample.map((c) => c.lnCap), d.penalty).beta);
+  }
+  const seOf = (j: number) => {
+    const xs = boots.map((b) => b[j]!);
+    const m = xs.reduce((s, v) => s + v, 0) / xs.length;
+    return Math.sqrt(xs.reduce((s, v) => s + (v - m) ** 2, 0) / xs.length);
+  };
+  const kinIdx = 2 + (kept.has('family') ? universe.families.length : 0) + (kept.has('category') ? universe.categories.length : 0);
+  const kinMults = boots.map((b) => Math.exp(b[kinIdx]!)).sort((a, b) => a - b);
+
+  const intercept = roundTo(fit.beta[0]!, 6);
+  const lnTvl = roundTo(fit.beta[1]!, 6);
+  const kinship = roundTo(fit.beta[kinIdx]!, 6);
+  const compLooRatio = new Map<string, number>();
+  comps.forEach((c, i) => compLooRatio.set(c.p.slug, c.p.mcap_usd! / Math.exp(looPreds[i]!)));
+
+  return {
+    intercept,
+    lnTvl,
+    kinship,
+    se: { intercept: seOf(0), lnTvl: seOf(1), kinship: seOf(kinIdx) },
+    kinshipBoot: {
+      median: quantile(kinMults, 0.5),
+      p5: quantile(kinMults, 0.05),
+      p95: quantile(kinMults, 0.95),
+      sharePositive: boots.filter((b) => b[kinIdx]! > 0).length / boots.length,
+    },
+    flatMultiple: median(comps.map((c) => c.p.mcap_usd! / c.p.tvl_usd)),
+    multipleAt100m: Math.exp(intercept + (lnTvl - 1) * Math.log(1e8)),
+    compsUsed: comps.length,
+    looMiss: bestLoo,
+    wfMiss: bestWf,
+    flatLooMiss: flat.loo,
+    flatWfMiss: flat.wf,
+    residQ,
+    honesty,
+    ladder,
+    kept: [...kept],
+    compLooRatio,
+  };
+}
+
+// ---------- odds model ----------
 
 interface Peer {
   p: SnapshotProtocol;
   y: number;
   ageYears: number;
-  listedAt: string;
+  lnTvl: number;
+  growth: number;
+  chainsLn: number;
+  family: string;
+  kinTok: number;
+  kinPre: number;
 }
 
-function selectPeers(snapshot: Snapshot): Peer[] {
-  const peers: Peer[] = [];
-  for (const p of snapshot.protocols) {
-    const age = ageDays(snapshot.as_of, p.listed_at);
-    if (age === null || age < 365) continue;
-    peers.push({ p, y: isPreToken(p) ? 0 : 1, ageYears: age / 365, listedAt: p.listed_at! });
+/** Peers: protocols listed at least a year before the snapshot — old enough to have recorded a token. */
+function selectPeers(snapshot: Snapshot, facts: Map<string, StemFacts>): Peer[] {
+  return snapshot.protocols
+    .filter((p) => {
+      const d = ageDays(snapshot.as_of, p.listed_at);
+      return d !== null && d >= 365;
+    })
+    .map((p) => {
+      const f = facts.get(p.slug)!;
+      return {
+        p,
+        y: isPreToken(p) ? 0 : 1,
+        ageYears: ageDays(snapshot.as_of, p.listed_at)! / DAY_YEAR,
+        lnTvl: Math.log(Math.max(1, p.tvl_usd)),
+        growth: growthF(p.change_7d),
+        chainsLn: Math.log(Math.max(1, p.chains.length)),
+        family: familyOf(p.category),
+        kinTok: f.kinTok ? 1 : 0,
+        kinPre: f.kinPre ? 1 : 0,
+      };
+    })
+    .sort((a, b) => (a.p.listed_at! < b.p.listed_at! ? -1 : a.p.listed_at! > b.p.listed_at! ? 1 : a.p.slug < b.p.slug ? -1 : 1));
+}
+
+/** Family token rates shrunk toward the base rate by 16 pseudo-observations. */
+function familyRates(peers: Peer[]): { base: number; rate: Record<string, number> } {
+  const base = peers.reduce((s, x) => s + x.y, 0) / peers.length;
+  const byFam = new Map<string, { n: number; k: number }>();
+  for (const x of peers) {
+    const e = byFam.get(x.family) ?? { n: 0, k: 0 };
+    e.n++;
+    e.k += x.y;
+    byFam.set(x.family, e);
   }
-  peers.sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
-  return peers;
+  const rate: Record<string, number> = {};
+  for (const [f, e] of byFam) rate[f] = (e.k + 16 * base) / (e.n + 16);
+  return { base, rate };
 }
 
-/** The shrunk family token rate over a training set: (tokens + 16 x base) / (n + 16). */
-function familyRates(train: Peer[], base: number): Map<string, number> {
-  const counts = new Map<string, { n: number; t: number }>();
-  for (const peer of train) {
-    const f = familyOf(peer.p.category);
-    const c = counts.get(f) ?? { n: 0, t: 0 };
-    c.n += 1;
-    c.t += peer.y;
-    counts.set(f, c);
-  }
-  const out = new Map<string, number>();
-  for (const [f, c] of counts) out.set(f, (c.t + 16 * base) / (c.n + 16));
-  return out;
-}
+const ODDS_FEATURES: { key: string; label: string; of: (x: Peer, famLogit: number) => number }[] = [
+  { key: 'age', label: '+ years listed', of: (x) => x.ageYears },
+  { key: 'kinTok', label: '+ sibling records a token', of: (x) => x.kinTok },
+  { key: 'kinPre', label: '+ sibling still pre-token', of: (x) => x.kinPre },
+  { key: 'family', label: '+ family rate (shrunk logit)', of: (_x, fl) => fl },
+  { key: 'size', label: '+ size (ln TVL)', of: (x) => x.lnTvl },
+  { key: 'growth', label: '+ 7-day growth', of: (x) => x.growth },
+  { key: 'chains', label: '+ chain count (ln)', of: (x) => x.chainsLn },
+];
 
-const logit = (p: number): number => Math.log(Math.min(0.999, Math.max(0.001, p)) / (1 - Math.min(0.999, Math.max(0.001, p))));
-
-/** The odds feature vector for one protocol at a stated age: [age, lnTvl, growth, lnChains, family]. */
-function oddsFeatures(p: SnapshotProtocol, ageYears: number, famRate: Map<string, number>, base: number): number[] {
-  const fam = famRate.get(familyOf(p.category)) ?? base;
-  return [ageYears, Math.log(Math.max(1, p.tvl_usd)), growthFeature(p.change_7d), Math.log(Math.max(1, p.chains.length)), logit(fam)];
-}
-
-function fitOddsModel(snapshot: Snapshot): OddsModel {
-  const peers = selectPeers(snapshot);
-  // The base rate and family rates are rounded before any prediction reads them: the dashboard
-  // ships these exact numbers and recomputes the odds from them, so Node and browser must agree
-  // digit for digit.
-  const base = roundTo(peers.reduce((s, x) => s + x.y, 0) / peers.length, 6);
-  const allFam = new Map([...familyRates(peers, base)].map(([f, r]) => [f, roundTo(r, 6)]));
-  const feat = (peer: Peer, fam: Map<string, number>): number[] => oddsFeatures(peer.p, peer.ageYears, fam, base);
-  const COL: Record<OddsTerm, number> = { age: 0, size: 1, growth: 2, chains: 3, family: 4 };
-  const design = (rows: Peer[], terms: OddsTerm[], fam: Map<string, number>): number[][] =>
-    rows.map((peer) => {
-      const f = feat(peer, fam);
-      return [1, ...([0, 1, 2, 3, 4] as const).map((j) => (terms.some((t) => COL[t] === j) ? f[j]! : 0))];
-    });
-
-  // Ten-fold: deterministic folds over the slug-sorted peers; walk-forward: fit the earlier-listed
-  // 60%, score the later 40%. The family feature is always derived from the training part only.
-  const folds: Peer[][] = Array.from({ length: 10 }, () => []);
-  peers.forEach((peer, i) => folds[i % 10]!.push(peer));
-  // Walk-forward with three expanding origins over the listing-date order, as in the value model.
-  const byDate = [...peers].sort((a, b) => (a.listedAt < b.listedAt ? -1 : a.p.slug < b.p.slug ? -1 : 1));
-  const ORIGINS = [0.5, 0.65, 0.8];
-  const wfChunks = ORIGINS.map((o, i) => {
-    const from = Math.floor(byDate.length * o);
-    const to = i + 1 < ORIGINS.length ? Math.floor(byDate.length * ORIGINS[i + 1]!) : byDate.length;
-    return { train: byDate.slice(0, from), test: byDate.slice(from, to) };
+function oddsDesign(peers: Peer[], terms: Set<string>, rates: { base: number; rate: Record<string, number> }): number[][] {
+  return peers.map((x) => {
+    const row = [1];
+    for (const f of ODDS_FEATURES) if (terms.has(f.key)) row.push(f.of(x, logit(rates.rate[x.family] ?? rates.base)));
+    return row;
   });
+}
 
-  const evaluate = (terms: OddsTerm[]): { tenfold: number; tenfoldCalled: number; wf: number; wfCalled: number } => {
-    const ps = new Map<string, number>();
-    for (let f = 0; f < 10; f++) {
-      const train = peers.filter((_, i) => i % 10 !== f);
-      const fam = familyRates(train, train.reduce((s, x) => s + x.y, 0) / train.length);
-      const fit = fitLogistic(design(train, terms, fam), train.map((x) => x.y));
-      for (const peer of folds[f]!) ps.set(peer.p.slug, fit.predictP(design([peer], terms, fam)[0]!));
-    }
-    const tenPs = peers.map((x) => ps.get(x.p.slug)!);
-    const tenYs = peers.map((x) => x.y);
-    const wfPs: number[] = [];
-    const wfYs: number[] = [];
-    for (const chunk of wfChunks) {
-      const fam = familyRates(chunk.train, chunk.train.reduce((s, x) => s + x.y, 0) / chunk.train.length);
-      const fit = fitLogistic(design(chunk.train, terms, fam), chunk.train.map((x) => x.y));
-      for (const peer of chunk.test) {
-        wfPs.push(fit.predictP(design([peer], terms, fam)[0]!));
-        wfYs.push(peer.y);
-      }
-    }
-    const called = (preds: number[], ys: number[]): number => preds.filter((p, i) => (p >= 0.5) === (ys[i] === 1)).length / ys.length;
-    return {
-      tenfold: brier(tenPs, tenYs),
-      tenfoldCalled: called(tenPs, tenYs),
-      wf: brier(wfPs, wfYs),
-      wfCalled: called(wfPs, wfYs),
-    };
-  };
-
-  const baseEval = evaluate([]);
-  const ladder: OddsLadderRow[] = [
-    { term: 'base rate of peers', tenfold: baseEval.tenfold, tenfoldCalled: baseEval.tenfoldCalled, wf: baseEval.wf, wfCalled: baseEval.wfCalled, verdict: 'baseline' },
-  ];
-  let current: OddsTerm[] = [];
-  let currentScore = { tenfold: baseEval.tenfold, wf: baseEval.wf };
-  for (const term of ['age', 'size', 'growth', 'chains', 'family'] as OddsTerm[]) {
-    const ev = evaluate([...current, term]);
-    const helps = ev.tenfold < currentScore.tenfold && ev.wf < currentScore.wf;
-    ladder.push({ term: ODDS_TERM_LABEL[term], tenfold: ev.tenfold, tenfoldCalled: ev.tenfoldCalled, wf: ev.wf, wfCalled: ev.wfCalled, verdict: helps ? 'kept' : 'tested, not kept' });
-    if (helps) {
-      current = [...current, term];
-      currentScore = { tenfold: ev.tenfold, wf: ev.wf };
-    }
+function oddsScores(peers: Peer[], terms: Set<string>): { tenfold: number; wf: number; tenfoldCalled: number; wfCalled: number } {
+  const called = (ps: number[], ys: number[]) => ps.reduce((s, p, i) => s + ((p > 0.5 ? 1 : 0) === ys[i] ? 1 : 0), 0) / ys.length;
+  // Ten-fold: slug-ordered folds, family rates refit inside each training fold.
+  const bySlug = [...peers].sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
+  const tfP: number[] = [];
+  const tfY: number[] = [];
+  for (let fold = 0; fold < 10; fold++) {
+    const train = bySlug.filter((_, i) => i % 10 !== fold);
+    const test = bySlug.filter((_, i) => i % 10 === fold);
+    const rates = familyRates(train);
+    const fit = fitLogistic(oddsDesign(train, terms, rates), train.map((x) => x.y));
+    const Xt = oddsDesign(test, terms, rates);
+    test.forEach((x, i) => {
+      tfP.push(fit.predictP(Xt[i]!));
+      tfY.push(x.y);
+    });
   }
+  // Walk-forward: three expanding origins by listing date, each predicting the next slice.
+  const n = peers.length;
+  const cuts = [Math.floor(n * 0.5), Math.floor(n * 0.65), Math.floor(n * 0.8), n];
+  const wfP: number[] = [];
+  const wfY: number[] = [];
+  for (let o = 0; o < 3; o++) {
+    const train = peers.slice(0, cuts[o]!);
+    const test = peers.slice(cuts[o]!, cuts[o + 1]!);
+    const rates = familyRates(train);
+    const fit = fitLogistic(oddsDesign(train, terms, rates), train.map((x) => x.y));
+    const Xt = oddsDesign(test, terms, rates);
+    test.forEach((x, i) => {
+      wfP.push(fit.predictP(Xt[i]!));
+      wfY.push(x.y);
+    });
+  }
+  return { tenfold: brier(tfP, tfY), wf: brier(wfP, wfY), tenfoldCalled: called(tfP, tfY), wfCalled: called(wfP, wfY) };
+}
 
-  const finalFit = fitLogistic(design(peers, current, allFam), peers.map((x) => x.y));
-  const beta = finalFit.beta.map((b) => roundTo(b, 6));
-  const famRecord: Record<string, number> = {};
-  for (const [f, r] of allFam) famRecord[f] = roundTo(r, 6);
-  const aMaxYears = roundTo(Math.max(...peers.map((x) => x.ageYears)), 4);
-  const probByAge = (p: SnapshotProtocol, _asOf: string, ageYears: number): number => {
-    const f = oddsFeatures(p, ageYears, allFam, base);
-    const x = [1, ...([0, 1, 2, 3, 4] as const).map((j) => (current.some((t) => COL[t] === j) ? f[j]! : 0))];
-    const z = x.reduce((s, v, j) => s + v * beta[j]!, 0);
-    return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
-  };
-  const oddsFor = (p: SnapshotProtocol, asOf: string, ageYears: number): number => {
-    const byNow = probByAge(p, asOf, ageYears);
-    const byMax = probByAge(p, asOf, aMaxYears);
-    const raw = (byMax - byNow) / Math.max(1e-9, 1 - byNow);
-    return Math.min(0.98, Math.max(0.02, raw));
-  };
+function fitOdds(peers: Peer[]): OddsModel {
+  const baseTerms = new Set<string>();
+  const base = oddsScores(peers, baseTerms);
+  const ladder: OddsLadderRow[] = [{ term: 'Base rate only', ...base, verdict: 'tested, not kept' }];
+  const kept = new Set<string>();
+  let bestTf = base.tenfold;
+  let bestWf = base.wf;
+  for (const cand of ODDS_FEATURES) {
+    const trial = new Set([...kept, cand.key]);
+    const s = oddsScores(peers, trial);
+    const pass = s.tenfold < bestTf && s.wf < bestWf;
+    if (pass) {
+      kept.add(cand.key);
+      bestTf = s.tenfold;
+      bestWf = s.wf;
+    }
+    ladder.push({ term: cand.label, ...s, verdict: pass ? 'kept' : 'tested, not kept' });
+  }
+  const rates = familyRates(peers);
+  const fit = fitLogistic(oddsDesign(peers, kept, rates), peers.map((x) => x.y));
+  // Ship beta in the fixed feature order [intercept, age, kinTok, kinPre, family]; dropped terms are 0.
+  const order = ['age', 'kinTok', 'kinPre', 'family'];
+  const beta = [roundTo(fit.beta[0]!, 6)];
+  let j = 1;
+  for (const key of order) beta.push(kept.has(key) ? roundTo(fit.beta[j++]!, 6) : 0);
+  const familyRate: Record<string, number> = {};
+  for (const [f, r] of Object.entries(rates.rate)) familyRate[f] = roundTo(r, 6);
   return {
-    kept: current,
-    ladder,
-    peers: peers.length,
-    baseRate: base,
     beta,
-    familyRate: famRecord,
-    brierTenfold: currentScore.tenfold,
-    brierWf: currentScore.wf,
-    baseBrierTenfold: baseEval.tenfold,
-    baseBrierWf: baseEval.wf,
-    aMaxYears,
-    probByAge,
-    oddsFor,
+    baseRate: roundTo(rates.base, 6),
+    peers: peers.length,
+    familyRate,
+    // Rounded to the precision the dashboard ships, so its recompute lands on the same odds.
+    aMaxYears: roundTo(Math.max(...peers.map((x) => x.ageYears)), 4),
+    brierTenfold: bestTf,
+    brierWf: bestWf,
+    baseBrierWf: base.wf,
+    ladder,
+    kept: [...kept],
   };
 }
 
-// ---------------------------------------------------------------------------
-// Scoring the board
-// ---------------------------------------------------------------------------
+// ---------- scoring ----------
 
-export interface ScoredProtocol {
+export interface ScoredRow {
   p: SnapshotProtocol;
   ageDays: number | null;
   ageYears: number;
@@ -494,93 +499,93 @@ export interface ScoredProtocol {
   rankHi: number;
 }
 
-export interface FittedModels {
-  value: ValueModel;
-  odds: OddsModel;
-  /** Median no-token age (years) across the ranked set: the read for a protocol with no listing date. */
-  medianAgeYears: number;
+/** P(records a token by `ageYears`) for a protocol with these features, under the shipped beta. */
+export function probByAge(odds: OddsModel, family: string, kinTok: number, kinPre: number, ageYears: number): number {
+  const fam = odds.familyRate[family] ?? odds.baseRate;
+  const z = odds.beta[0]! + odds.beta[1]! * ageYears + odds.beta[2]! * kinTok + odds.beta[3]! * kinPre + odds.beta[4]! * logit(fam);
+  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
 }
 
+/** Token odds: the chance it records a token between its current age and the oldest cohort's age. */
+export function tokenOdds(odds: OddsModel, family: string, kinTok: number, kinPre: number, ageYears: number): number {
+  const byNow = probByAge(odds, family, kinTok, kinPre, ageYears);
+  const byMax = probByAge(odds, family, kinTok, kinPre, odds.aMaxYears);
+  const raw = (byMax - byNow) / Math.max(1e-9, 1 - byNow);
+  return Math.min(0.98, Math.max(0.02, raw));
+}
+
+/** Value if a token launches, from the shipped (rounded) coefficients. */
+export function valueIfOf(value: ValueModel, tvlUsd: number, kinship: number): number {
+  return Math.exp(value.intercept + value.lnTvl * Math.log(Math.max(1, tvlUsd)) + value.kinship * kinship);
+}
+
+/** Fit both models on the snapshot. */
 export function fitModels(snapshot: Snapshot): FittedModels {
-  const value = fitValueModel(snapshot);
-  const odds = fitOddsModel(snapshot);
-  return { value, odds, medianAgeYears: 1 };
+  const facts = stemFacts(snapshot.protocols);
+  const comps = selectComps(snapshot);
+  const peers = selectPeers(snapshot, facts);
+  return {
+    value: fitValue(comps),
+    odds: fitOdds(peers),
+    medianAgeYears: roundTo(median(peers.map((x) => x.ageYears)), 4),
+    facts,
+  };
 }
 
-const BOOTSTRAP_REFITS = 200;
-const BOOTSTRAP_SEED = 20261114;
+/** Score the ranked protocols: value-if, odds, implied value, ranges, bootstrap rank ranges. */
+export function scoreBoard(snapshot: Snapshot, models: FittedModels, ranked: SnapshotProtocol[]): ScoredRow[] {
+  const { value, odds, facts } = models;
+  const base = ranked.map((p) => {
+    const d = ageDays(snapshot.as_of, p.listed_at);
+    // Rounded to the shipped precision: the dashboard recomputes odds from this exact figure.
+    const ageYears = d === null ? models.medianAgeYears : roundTo(d / DAY_YEAR, 4);
+    const f = facts.get(p.slug)!;
+    const valueIf = valueIfOf(value, p.tvl_usd, f.kinship ? 1 : 0);
+    const o = tokenOdds(odds, familyOf(p.category), f.kinTok ? 1 : 0, f.kinPre ? 1 : 0, ageYears);
+    return { p, ageDays: d, ageYears, valueIf, odds: o, implied: Math.max(1, Math.round(valueIf * o)) };
+  });
+  const order = [...base].sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : 1));
 
-/**
- * Score the ranked protocols and attach bootstrap rank ranges: 200 seeded refits of the value
- * model on resampled comps, odds held at the fitted curve, ranks recorded per refit.
- */
-export function scoreBoard(snapshot: Snapshot, models: FittedModels, ranked: SnapshotProtocol[]): ScoredProtocol[] {
-  const { value, odds } = models;
-  const ages = ranked.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((a): a is number => a !== null);
-  // Ages ship to the dashboard rounded to 4 dp; score with the shipped values so the browser's
-  // recompute lands on the same integers this build writes into board.json.
-  const medianAgeYears = roundTo(median(ages) / 365, 4);
-  models.medianAgeYears = medianAgeYears;
-  const score = (p: SnapshotProtocol): ScoredProtocol => {
-    const age = ageDays(snapshot.as_of, p.listed_at);
-    const ageYears = roundTo(age === null ? medianAgeYears : age / 365, 4);
-    const valueIf = Math.exp(value.predictLn(p, snapshot.as_of, ageYears));
-    const o = odds.oddsFor(p, snapshot.as_of, ageYears);
-    const implied = Math.max(1, Math.round(valueIf * o));
-    return {
-      p,
-      ageDays: age,
-      ageYears,
-      valueIf,
-      odds: o,
-      implied,
-      p25: Math.max(1, Math.round(valueIf * Math.exp(value.residQ.q25) * o)),
-      p75: Math.max(1, Math.round(valueIf * Math.exp(value.residQ.q75) * o)),
-      p10: Math.max(1, Math.round(valueIf * Math.exp(value.residQ.q10) * o)),
-      p90: Math.max(1, Math.round(valueIf * Math.exp(value.residQ.q90) * o)),
-      rankLo: 0,
-      rankHi: 0,
-    };
-  };
-  const scored = ranked.map((p) => score(p));
-  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : 1));
-
-  // Bootstrap the value fit: resample the comps, refit the kept terms, re-read every row's value.
+  // Rank ranges: 200 seeded bootstrap refits of the value model; odds held at the fitted figure.
   const comps = selectComps(snapshot);
-  const families = [...new Set(comps.map((c) => familyOf(c.p.category)))].sort();
-  const categories = [...new Set(comps.map((c) => c.p.category ?? ''))].sort();
-  const rand = rng(BOOTSTRAP_SEED);
-  const rankSamples = new Map<string, number[]>(scored.map((s) => [s.p.slug, []]));
-  for (let r = 0; r < BOOTSTRAP_REFITS; r++) {
-    const sample = Array.from({ length: comps.length }, () => comps[Math.floor(rand() * comps.length)]!);
-    const { X, penalty } = valueDesign(sample, value.kept, families, categories);
-    const fit = fitLinear(X, sample.map((c) => c.lnCap), penalty);
-    const cols = valueDesign(comps, value.kept, families, categories).columns;
-    const b = fit.beta;
-    const coef = (name: string): number => (cols.indexOf(name) >= 0 ? b[cols.indexOf(name)]! : 0);
-    const famEff = new Map<string, number>();
-    const catEff = new Map<string, number>();
-    cols.forEach((col, j) => {
-      if (col.startsWith('fam:')) famEff.set(col.slice(4), b[j]!);
-      if (col.startsWith('cat:')) catEff.set(col.slice(4), b[j]!);
-    });
-    const values = scored.map((s) => {
-      const p = s.p;
-      let z = coef('intercept') + coef('lnTvl') * Math.log(Math.max(1, p.tvl_usd));
-      if (value.kept.includes('family')) z += famEff.get(familyOf(p.category)) ?? 0;
-      if (value.kept.includes('category')) z += catEff.get(p.category ?? '') ?? 0;
-      if (value.kept.includes('growth')) z += coef('growth') * growthFeature(p.change_7d);
-      if (value.kept.includes('age')) z += coef('age') * s.ageYears;
-      if (value.kept.includes('chains')) z += coef('chains') * Math.log(Math.max(1, p.chains.length));
-      return Math.exp(z) * s.odds;
-    });
-    const order = values.map((v, i) => [v, i] as const).sort((a, b2) => b2[0] - a[0]);
-    order.forEach(([, idx], pos) => rankSamples.get(scored[idx]!.p.slug)!.push(pos + 1));
+  const kept = new Set(value.kept);
+  const universe = universeOf(comps);
+  const kinIdx = 2 + (kept.has('family') ? universe.families.length : 0) + (kept.has('category') ? universe.categories.length : 0);
+  const rand = rng(20261114);
+  const ranksBySlug = new Map<string, number[]>(base.map((r) => [r.p.slug, []]));
+  let done = 0;
+  while (done < 200) {
+    const sample = comps.map(() => comps[Math.floor(rand() * comps.length)]!);
+    if (kept.has('kinship') && !sample.some((c) => c.kinship === 1)) continue;
+    done++;
+    const d = valueDesign(sample, kept, universe);
+    const fit = fitLinear(d.X, sample.map((c) => c.lnCap), d.penalty);
+    const b0 = fit.beta[0]!;
+    const b1 = fit.beta[1]!;
+    const bk = fit.beta[kinIdx]!;
+    const scored = base.map((r) => ({
+      slug: r.p.slug,
+      implied: Math.exp(b0 + b1 * Math.log(Math.max(1, r.p.tvl_usd)) + bk * (facts.get(r.p.slug)!.kinship ? 1 : 0)) * r.odds,
+    }));
+    scored.sort((a, b2) => b2.implied - a.implied || (a.slug < b2.slug ? -1 : 1));
+    scored.forEach((s, i) => ranksBySlug.get(s.slug)!.push(i + 1));
   }
-  for (const s of scored) {
-    const samples = rankSamples.get(s.p.slug)!;
-    s.rankLo = Math.max(1, Math.floor(quantile(samples, 0.05)));
-    s.rankHi = Math.min(scored.length, Math.ceil(quantile(samples, 0.95)));
-  }
-  return scored;
+
+  return order.map((r) => {
+    const ranks = [...ranksBySlug.get(r.p.slug)!].sort((a, b) => a - b);
+    return {
+      p: r.p,
+      ageDays: r.ageDays,
+      ageYears: r.ageYears,
+      valueIf: r.valueIf,
+      odds: r.odds,
+      implied: r.implied,
+      p25: Math.max(1, Math.round(r.implied * Math.exp(value.residQ.q25))),
+      p75: Math.max(1, Math.round(r.implied * Math.exp(value.residQ.q75))),
+      p10: Math.max(1, Math.round(r.implied * Math.exp(value.residQ.q10))),
+      p90: Math.max(1, Math.round(r.implied * Math.exp(value.residQ.q90))),
+      rankLo: Math.max(1, Math.floor(quantile(ranks, 0.05))),
+      rankHi: Math.min(base.length, Math.ceil(quantile(ranks, 0.95))),
+    };
+  });
 }

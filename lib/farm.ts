@@ -7,17 +7,18 @@ import type { SnapshotProtocol } from './snapshot.ts';
 import { familyOf } from './snapshot.ts';
 
 export interface Scenario {
+  /** The most one plan may put in. */
   deposit: number;
+  /** The plan's share of the protocol's TVL: size must not move the pool it farms. */
+  pct: number;
   dropShare: number;
   horizonWeeks: number;
 }
 
-export const DEFAULT_SCENARIO: Scenario = { deposit: 10_000, dropShare: 0.07, horizonWeeks: 12 };
+export const DEFAULT_SCENARIO: Scenario = { deposit: 10_000, pct: 0.0002, dropShare: 0.07, horizonWeeks: 12 };
 export const TBILL_ANNUAL = 0.04;
 /** A farm must clear this net per hands-on hour, on top of the T-bill, to earn a FARM verdict. */
 export const FARM_HOUR_LINE = 25;
-/** The plan never takes more than this share of a protocol's TVL: size must not move the pool. */
-export const PLAN_TVL_SHARE = 0.0002;
 
 /** One simple transaction's gas, in dollars, on the chains the snapshot names most. */
 const GAS_USD: Record<string, number> = {
@@ -42,9 +43,9 @@ export function primaryChain(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'Ethereum';
 }
 
-/** The plan's size under a scenario: the deposit, capped at 0.02% of TVL, floored at $250. */
+/** The plan's size under a scenario: the scenario's share of TVL, capped at the deposit, floored at $250. */
 export function planSize(tvlUsd: number, scenario: Scenario): number {
-  return Math.max(250, Math.min(scenario.deposit, Math.floor(PLAN_TVL_SHARE * tvlUsd)));
+  return Math.max(250, Math.min(scenario.deposit, Math.floor(scenario.pct * tvlUsd)));
 }
 
 export interface FarmMath {
@@ -82,7 +83,7 @@ function coreAction(p: SnapshotProtocol, plan: number, chain: string): string {
   const c = p.category ?? '';
   const fam = familyOf(c);
   const amt = money(plan);
-  if (c === 'Lending' || c === 'CDP') return `Supply ${amt} of USDC to ${p.name} on ${chain} as collateral and, if the app offers points for it, open one small borrow against it and repay it within the first week.`;
+  if (c === 'Lending' || c === 'CDP') return `Supply ${amt} of USDC to ${p.name} on ${chain} as collateral; if it offers points for borrowing, open one small borrow and repay it within the first week.`;
   if (c === 'Dexs') return `Provide ${amt} of liquidity to ${p.name}'s deepest stablecoin pool on ${chain}, in range, and leave the position untouched between weekly touches.`;
   if (fam === 'Yield & vaults') return `Deposit ${amt} of USDC (or the asset the strategy names) into ${p.name}'s main vault on ${chain}. Note whether it auto-compounds and whether its receipt token earns points when held or used elsewhere. Start with a $100 test, then size up to the full ${amt}.`;
   if (fam === 'Trading') return `Deposit ${amt} of USDC as margin or vault capital on ${p.name} (${chain}) and run one small hedged position a week so the account shows real use, not a parked balance.`;
@@ -143,63 +144,63 @@ export function farmPlan(input: FarmInput, scenario: Scenario): { steps: FarmSte
   const steps: FarmStep[] = [
     {
       tag: 'SETUP',
-      text: `Set up an EVM wallet (a hardware-backed account is best) used only for this farm and withdraw about $5 of ${chain}'s gas token to it from an exchange.`,
-      cost: `${money2(WITHDRAWAL_USD)} (one exchange withdrawal)`,
+      text: `Set up an EVM wallet (hardware-backed is best) used only for this farm; withdraw about $5 of ${chain}'s gas token to it from an exchange.`,
+      cost: `${money2(WITHDRAWAL_USD)} (exchange withdrawal)`,
       time: '10 min hands-on',
     },
     {
       tag: 'VERIFY',
-      text: `Reach ${p.name} from its DefiLlama page (defillama.com/protocol/${p.slug}) or its official accounts, bookmark the app and match the contract addresses against its docs. Never sign an approval from a link sent in a DM.`,
+      text: `Reach ${p.name} from its DefiLlama page (defillama.com/protocol/${p.slug}) or official accounts; bookmark the app and match contract addresses against its docs. Never sign from a DM link.`,
       cost: 'free',
       time: '5 min hands-on',
     },
     {
       tag: 'FUND',
       text: `Withdraw ${money(plan)} of USDC straight to ${chain} from an exchange that supports it, or move it from Ethereum with a large bridge that lists ${chain}.`,
-      cost: `${money2(WITHDRAWAL_USD)} (exchange withdrawal fee)`,
-      time: '10 min hands-on; wait 2-20 minutes to arrive',
+      cost: `${money2(WITHDRAWAL_USD)} (exchange withdrawal)`,
+      time: '10 min hands-on; 2-20 min to arrive',
     },
     {
       tag: 'RISK',
       text: riskRead(p),
-      cost: 'free (reading only; the deposit is the capital at risk)',
+      cost: 'free (reading only)',
       time: '10 min hands-on',
     },
     {
       tag: 'CORE',
       text: coreAction(p, plan, chain),
-      cost: `${money2(3 * gas)} (3 transactions at about ${money2(gas)} on ${chain})`,
+      cost: `${money2(3 * gas)} (3 tx at ~${money2(gas)}, ${chain})`,
       time: '15 min hands-on',
     },
     {
       tag: 'DEEPEN',
       text: otherChain
-        ? `Hold the receipt token, or post it where ${p.name} lists a points boost (a lending market or an LP), but never loop it more than once. A second deployment on ${otherChain} lets the same wallet show activity on more than one chain.`
-        : `Hold the receipt token, or post it where ${p.name} lists a points boost (a lending market or an LP), but never loop it more than once: a second loop doubles the contracts that can fail for the same drop.`,
-      cost: `${money2(2 * gas)} (2 transactions at about ${money2(gas)} on ${chain})`,
+        ? `Hold the receipt token, or post it where ${p.name} lists a points boost (a lending market or LP); never loop it more than once. A second deployment on ${otherChain} shows activity on more than one chain.`
+        : `Hold the receipt token, or post it where ${p.name} lists a points boost (a lending market or LP); never loop it more than once — a second loop doubles the contracts that can fail for the same drop.`,
+      cost: `${money2(2 * gas)} (2 tx at ~${money2(gas)}, ${chain})`,
       time: '10 min hands-on',
     },
     {
       tag: 'CADENCE',
       text: `${p.name} has run with no token recorded. Touch the position once a week (a top-up, a claim, a vote) so the wallet shows steady use rather than one deposit.`,
-      cost: `${money2(gas * weeks)} (1 transaction a week at about ${money2(gas)} on ${chain})`,
-      time: `5 min a week for ${weeks} weeks hands-on`,
+      cost: `${money2(gas * weeks)} (1 tx/week at ~${money2(gas)}, ${chain})`,
+      time: `5 min/week × ${weeks} hands-on`,
     },
     {
       tag: 'WATCH',
-      text: `Exit rule, checked weekly: withdraw if TVL prints below ${money(exitTvl)}, which is -${exitPct}% from today's ${money(input.tvlUsd)} (its last week was ${chg > 0 ? '+' : ''}${chg.toFixed(1)}%); also if withdrawals are paused or the team says a snapshot has already been taken.`,
+      text: `Exit rule, checked weekly: withdraw if TVL prints below ${money(exitTvl)} (-${exitPct}% from today's ${money(input.tvlUsd)}; last week ${chg > 0 ? '+' : ''}${chg.toFixed(1)}%), or if withdrawals pause or a snapshot is announced as taken.`,
       cost: 'free',
-      time: `5 min a week for ${weeks} weeks hands-on`,
+      time: `5 min/week × ${weeks} hands-on`,
     },
     {
       tag: 'EXIT',
-      text: `At the horizon's end, or on a token announcement, claim only from the link ${p.name} itself publishes, then unwind the position in the reverse order it was built and bridge the proceeds back to the exchange chain.`,
-      cost: `${money2(2 * gas)} (2 transactions at about ${money2(gas)} on ${chain})`,
+      text: `At the horizon's end, or on a token announcement, claim only from the link ${p.name} itself publishes, unwind in reverse order, and bridge proceeds back to the exchange chain.`,
+      cost: `${money2(2 * gas)} (2 tx at ~${money2(gas)}, ${chain})`,
       time: '15 min hands-on',
     },
     {
       tag: 'RECORD',
-      text: `Keep a ledger from the first transaction: date, transaction hash, asset, amount and dollar value of the ${money(plan)}, of every top-up, claim and withdrawal. A claim may ask the wallet to prove its history, and a drop is taxable income in many places at its value on the day it arrives.`,
+      text: `Keep a ledger from the first transaction: date, hash, asset, amount and dollar value of the ${money(plan)} and every top-up, claim and withdrawal. A claim may ask for proof of history; a drop is taxable in many places at arrival value.`,
       cost: 'nothing but the log',
       time: '10 min hands-on',
     },
