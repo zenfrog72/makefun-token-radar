@@ -120,7 +120,7 @@
   function railHtml() {
     var pl = V.ladder.find(function (l) { return l.term.indexOf('placebo') >= 0 || l.term.indexOf('control') >= 0; });
     var rec = Math.round(O.base_rate * O.peers);
-    return '<div class="basestrip"><b>' + x2(K.flat_wf_miss) + '</b> flat · <b>' + K.odds_base_brier_wf.toFixed(3) + '</b> base<br><b>50·80</b> stated · <b>$50/hr</b> tier</div>' + scatterHtml() +
+    return '<div class="basestrip"><b>' + x2(K.flat_wf_miss) + '</b> flat · <b>' + K.odds_base_brier_wf.toFixed(3) + '</b> base<br><b>50·80</b> stated · <b>$50/hr</b></div>' + scatterHtml() +
       ph('Value ablation', 'lower better') +
       '<div class="cap">placebo ' + x2(pl.loo) + '/' + x2(pl.wf) + ' · sign 47%</div>' +
       ladderTable(valueLadderRows().filter(function (r) { return r[0].indexOf('placebo') < 0; }), [{ t: 'Term' }, { t: 'LOO', r: 1 }, { t: 'WF', r: 1 }, { t: 'Sign', r: 1 }, { t: '' }]) + '</section>' +
