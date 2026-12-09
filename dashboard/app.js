@@ -1,4 +1,4 @@
-// Launch Radar: recomputes implied values from shipped coefficients, checks board.json, renders. No network.
+// Launch Radar.
 (function () {
   'use strict';
   var D = window.RADAR;
@@ -8,7 +8,6 @@
   function ph(t, n) { return '<section class="panel"><div class="phead"><h2>' + t + '</h2>' + (n ? '<span class="note">' + n + '</span>' : '') + '</div>'; }
   var V = D.value, O = D.odds, K = D.kpis;
   var state = { tab: 'all', q: '', cat: 'all', chain: 'all', sort: 'rank', dir: 1, limit: 12, theme: 'dark', sc: { deposit: D.scenario.deposit, pct: D.scenario.pct, dropShare: D.scenario.dropShare, horizonWeeks: D.scenario.horizonWeeks } };
-  // Sign stability per term (200 seeded refits).
   var SIGN_V = { 'Size curve': 100, 'family effect': null, 'category effect': null, 'stem kinship': 96, '7-day growth': 90, 'years listed': 82, 'chain count': 84, 'control': 47 };
   var SIGN_O = { 'years listed': 100, 'sibling records': 100, 'sibling still': 100, 'family rate': 100, 'size (ln TVL)': 59, '7-day growth': 89, 'chain count': 93 };
   function signOf(map, term) { var k = Object.keys(map).find(function (x) { return term.indexOf(x) >= 0; }); return k ? map[k] : undefined; }
@@ -106,27 +105,27 @@
     var t = tiers(vm);
     var card = function (h, b, s, cls) { return '<div class="kpi' + (cls ? ' ' + cls : '') + '"><h3>' + h + '</h3><div class="big">' + b + (s ? '<span class="base">' + s + '</span>' : '') + '</div></div>'; };
     return '<div class="kpis">' +
-      card('Miss vs flat', x2(K.wf_miss), '· ' + x2(K.flat_wf_miss)) +
-      card('Honesty vs stated', K.honesty_p2575_wf + '·' + K.honesty_p1090_wf, '· 50·80') +
-      card('Odds Brier vs base', K.odds_brier_wf.toFixed(3), '· ' + K.odds_base_brier_wf.toFixed(3), 'brier') +
+      card('Miss vs flat', x2(K.wf_miss), '·' + x2(K.flat_wf_miss)) +
+      card('Honesty vs stated', K.honesty_p2575_wf + '·' + K.honesty_p1090_wf, '·50·80') +
+      card('Odds Brier vs base', K.odds_brier_wf.toFixed(3), '·' + K.odds_base_brier_wf.toFixed(3), 'brier') +
       card('Terms kept BOTH', K.value_terms_kept + '/' + K.value_terms_tested + '·' + K.odds_terms_kept + '/' + K.odds_terms_tested, '') +
-      card('Worth farming', t.f50 + '/' + D.rows.length, '· $50/hr') +
+      card('Worth farming', t.f50 + '/' + D.rows.length, '·$50/hr') +
       '</div>';
   }
   function scatterHtml() {
     var sc = heldoutScatter('rail');
     return ph('Held-out scatter', sc.n + ' peers · ' + K.within3_loo + '% in ×3') + sc.svg +
-      '<p class="small mut">Traded cap vs model price, log–log. Dashed = ±×3.</p></section>';
+      '<p class="small mut">Traded cap vs model price, log–log.</p></section>';
   }
   function railHtml() {
     var pl = V.ladder.find(function (l) { return l.term.indexOf('placebo') >= 0 || l.term.indexOf('control') >= 0; });
     var rec = Math.round(O.base_rate * O.peers);
-    return scatterHtml() +
-      ph('Value ablation', 'miss ×, lower better') +
+    return '<div class="basestrip"><b>' + x2(K.flat_wf_miss) + '</b> flat · <b>' + K.odds_base_brier_wf.toFixed(3) + '</b> base<br><b>50·80</b> stated · <b>$50/hr</b> tier</div>' + scatterHtml() +
+      ph('Value ablation', 'lower better') +
       '<div class="cap">placebo ' + x2(pl.loo) + '/' + x2(pl.wf) + ' · sign 47%</div>' +
       ladderTable(valueLadderRows().filter(function (r) { return r[0].indexOf('placebo') < 0; }), [{ t: 'Term' }, { t: 'LOO', r: 1 }, { t: 'WF', r: 1 }, { t: 'Sign', r: 1 }, { t: '' }]) + '</section>' +
-      ph('Odds ablation', 'Brier, lower better') +
-      '<div class="cap">' + rec + '/' + O.peers + ' peers record a token</div>' +
+      ph('Odds ablation', 'lower better') +
+      '<div class="cap">' + rec + '/' + O.peers + ' record a token</div>' +
       ladderTable(oddsLadderRows(), [{ t: 'Term' }, { t: '10f', r: 1 }, { t: 'WF', r: 1 }, { t: 'Sign', r: 1 }, { t: '' }]) + '</section>';
   }
   function acctHtml() {
