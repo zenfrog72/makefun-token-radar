@@ -105,11 +105,11 @@
     var t = tiers(vm);
     var card = function (h, b, s, cls) { return '<div class="kpi' + (cls ? ' ' + cls : '') + '"><h3>' + h + '</h3><div class="big">' + b + (s ? '<span class="base">' + s + '</span>' : '') + '</div></div>'; };
     return '<div class="kpis">' +
-      card('Miss vs flat', x2(K.wf_miss), '·' + x2(K.flat_wf_miss)) +
-      card('Honesty vs stated', K.honesty_p2575_wf + '/' + K.honesty_p1090_wf, '·50/80') +
-      card('Odds Brier vs base', K.odds_brier_wf.toFixed(3), '·' + K.odds_base_brier_wf.toFixed(3), 'brier') +
+      card('Miss vs flat', x2(K.wf_miss), 'vs ' + x2(K.flat_wf_miss)) +
+      card('Honesty vs stated', K.honesty_p2575_wf + '/' + K.honesty_p1090_wf, 'vs 50 / 80') +
+      card('Odds Brier vs base', K.odds_brier_wf.toFixed(3), 'vs ' + K.odds_base_brier_wf.toFixed(3), 'brier') +
       card('Terms kept BOTH', K.value_terms_kept + '/' + K.value_terms_tested + '·' + K.odds_terms_kept + '/' + K.odds_terms_tested, '') +
-      card('Worth farming', t.f50 + '/' + D.rows.length, '·$50/hr') +
+      card('Worth farming', t.f50 + '/' + D.rows.length, 'vs $50/hr') +
       '</div>';
   }
   function scatterHtml() {

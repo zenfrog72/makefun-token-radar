@@ -47,7 +47,7 @@ button{cursor:pointer}
 .top p.thesis{font-size:17px;font-weight:650;color:#fff;margin-top:1px;line-height:1.15}
 .top>div:first-child{flex:1}
 .formula{font-size:14px!important;font-weight:600}
-.faith{display:flex;flex-direction:column;gap:1px;border:1px solid #246;background:#134;color:#eef;border-radius:6px;padding:1px 10px;margin:1px 0 2px;font-size:20px;font-weight:600;font-family:var(--mono);line-height:1.15}
+.faith{display:flex;flex-direction:column;gap:1px;border:1px solid #246;background:#134;color:#eef;border-radius:6px;padding:1px 10px;margin:1px 0 2px;font-size:19px;font-weight:600;font-family:var(--mono);line-height:1.12}
 .faithline{display:flex;flex-wrap:wrap;gap:2px 14px}
 .faith .seal{color:#7c9}
 .ladnote{font-size:20px;font-weight:600;margin:2px 0 0;line-height:1.15}
@@ -60,12 +60,12 @@ button{cursor:pointer}
 #theme-toggle{background:var(--panel);border:1px solid var(--line2);border-radius:6px;padding:3px 10px;font-size:14px;color:var(--muted);margin-left:10px}
 .seal{color:var(--seal-ink);font-family:var(--mono);white-space:nowrap}
 .seal.bad{color:var(--sb-ink)}
-.kpis{display:grid;grid-template-columns:0.955fr 0.955fr 1.035fr 0.74fr 1.125fr;gap:1px;margin-bottom:2px}
-.kpi{background:#123;border:1px solid #246;color:#fff;border-radius:8px;padding:2px 2px 3px;min-width:0}
-.kpi h3{font-family:Noto Sans Condensed,var(--sans);font-size:19px;font-weight:700;color:#abc;margin:0;white-space:nowrap;overflow:hidden;line-height:1.15}
-.kpi .big{font-family:DejaVu Sans Mono,var(--mono);font-size:34px;font-weight:700;white-space:nowrap;line-height:1.08;letter-spacing:.02em}
-.kpi .base{font:800 22px DejaVu Sans Mono,var(--mono);letter-spacing:.02em;margin-left:3px;color:#fff}
-.kpi.brier .big{font-family:DejaVu Sans Mono,var(--mono);font-size:38px;font-weight:800;letter-spacing:0.02em}
+.kpis{display:grid;grid-template-columns:0.955fr 0.955fr 1.035fr 0.74fr 1.125fr;gap:1px;margin-bottom:1px}
+.kpi{background:#eef3f8;border:1px solid #b9c9da;color:#10222f;border-radius:8px;padding:1px 1px 2px;min-width:0}
+.kpi h3{font-family:Noto Sans Condensed,var(--sans);font-size:17px;font-weight:700;color:#456;margin:0;white-space:nowrap;overflow:hidden;line-height:1.1}
+.kpi .big{font-family:DejaVu Sans Mono,var(--mono);font-size:34px;font-weight:700;white-space:nowrap;line-height:1.0}
+.kpi .base{display:block;font:700 26px/1.05 "Liberation Mono",var(--mono);letter-spacing:.06em;color:#345}
+.kpi.brier .big{font-family:DejaVu Sans Mono,var(--mono);font-size:40px;font-weight:800;letter-spacing:0.03em}
 .basestrip{font:650 22px/1.12 DejaVu Sans Mono,var(--mono);color:var(--muted);padding:2px 2px 0}.basestrip b{font-weight:800;color:var(--ink);letter-spacing:.02em}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:2px 12px 2px;margin-bottom:1px}
 .panel p{margin:3px 0}
