@@ -106,7 +106,7 @@
     var card = function (h, b, s, cls) { return '<div class="kpi' + (cls ? ' ' + cls : '') + '"><h3>' + h + '</h3><div class="big">' + b + (s ? '<span class="base">' + s + '</span>' : '') + '</div></div>'; };
     return '<div class="kpis">' +
       card('Miss vs flat', x2(K.wf_miss), '·' + x2(K.flat_wf_miss)) +
-      card('Honesty vs stated', K.honesty_p2575_wf + '·' + K.honesty_p1090_wf, '·50·80') +
+      card('Honesty vs stated', K.honesty_p2575_wf + '/' + K.honesty_p1090_wf, '·50/80') +
       card('Odds Brier vs base', K.odds_brier_wf.toFixed(3), '·' + K.odds_base_brier_wf.toFixed(3), 'brier') +
       card('Terms kept BOTH', K.value_terms_kept + '/' + K.value_terms_tested + '·' + K.odds_terms_kept + '/' + K.odds_terms_tested, '') +
       card('Worth farming', t.f50 + '/' + D.rows.length, '·$50/hr') +
@@ -120,7 +120,7 @@
   function railHtml() {
     var pl = V.ladder.find(function (l) { return l.term.indexOf('placebo') >= 0 || l.term.indexOf('control') >= 0; });
     var rec = Math.round(O.base_rate * O.peers);
-    return '<div class="basestrip"><b>' + x2(K.flat_wf_miss) + '</b> flat · <b>' + K.odds_base_brier_wf.toFixed(3) + '</b> base<br><b>50·80</b> stated · <b>$50/hr</b></div>' + scatterHtml() +
+    return '<div class="basestrip"><b>' + x2(K.flat_wf_miss) + '</b> flat · <b>' + K.odds_base_brier_wf.toFixed(3) + '</b> base<br><b>50/80</b> stated · <b>$50/hr</b></div>' + scatterHtml() +
       ph('Value ablation', 'lower better') +
       '<div class="cap">placebo ' + x2(pl.loo) + '/' + x2(pl.wf) + ' · sign 47%</div>' +
       ladderTable(valueLadderRows().filter(function (r) { return r[0].indexOf('placebo') < 0; }), [{ t: 'Term' }, { t: 'LOO', r: 1 }, { t: 'WF', r: 1 }, { t: 'Sign', r: 1 }, { t: '' }]) + '</section>' +
