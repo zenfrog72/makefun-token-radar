@@ -94,7 +94,7 @@
       '<div class="faithline"><span>' + K.within3_wf + '% within ×3</span><span>DefiLlama ' + esc(D.as_of) + '</span>' +
       '<span class="seal' + (ok ? '' : ' bad') + '">seal ' + matched + '/' + D.rows.length + ' · watchlist ' + K.watchlist_ranked + '/' + K.watchlist_size + '</span></div></div>';
   }
-  var LEDGER_COLORS = { ranked_watchlist: '#43b581', ranked_early: '#2f7d54', ranked_above_floor: '#7fc79a', token_priced: '#5b8dd9', token_unpriced: '#54677c', out_bridge: '#d9a441', out_staking: '#3aa79c', out_exchange: '#8a6bc9', out_versioned: '#95a5b5' };
+  var LEDGER_COLORS = { ranked_watchlist: '#00a651', ranked_early: '#007a3d', ranked_above_floor: '#00c853', token_priced: '#1e6fff', token_unpriced: '#3d5a80', out_bridge: '#ff9f00', out_staking: '#00bfa5', out_exchange: '#7c4dff', out_versioned: '#78909c' };
   function headerHtml() {
     return '<div class="top"><div><h1>Launch Radar</h1><p class="thesis">' + D.rows.length + ' pre-token protocols valued by size × odds — miss ' + x2(K.wf_miss) + ' held-out.</p>' +
       '<p class="formula">predicted = value-if-token × launch odds · kept only if both held-out tests improve</p></div>' +
