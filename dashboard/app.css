@@ -63,7 +63,7 @@ button{cursor:pointer}
 .kpis{display:grid;grid-template-columns:0.955fr 0.955fr 1.035fr 0.74fr 1.125fr;gap:1px;margin-bottom:2px}
 .kpi{background:#123;border:1px solid #246;color:#fff;border-radius:8px;padding:2px 2px 3px;min-width:0}
 .kpi h3{font-family:Noto Sans Condensed,var(--sans);font-size:19px;font-weight:700;color:#abc;margin:0;white-space:nowrap;overflow:hidden;line-height:1.15}
-.kpi .big{font-family:DejaVu Sans Mono,var(--mono);font-size:34px;font-weight:800;white-space:nowrap;line-height:1.08;font-variant-numeric:tabular-nums}
+.kpi .big{font-family:DejaVu Sans Mono,var(--mono);font-size:34px;font-weight:700;white-space:nowrap;line-height:1.08;letter-spacing:.02em}
 .kpi .base{font:800 22px DejaVu Sans Mono,var(--mono);letter-spacing:.02em;margin-left:3px;color:#fff}
 .kpi.brier .big{font-family:DejaVu Sans Mono,var(--mono);font-size:38px;font-weight:800;letter-spacing:0.02em}
 .basestrip{font:650 22px/1.12 DejaVu Sans Mono,var(--mono);color:var(--muted);padding:2px 2px 0}.basestrip b{font-weight:800;color:var(--ink);letter-spacing:.02em}
